@@ -15,11 +15,63 @@ from mozaik.connectors.vision import MapDependentModularConnectorFunction
 from mozaik.tools.circ_stat import circular_dist
 import scipy.stats
 import pathlib
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from mozaik.sheets import Sheet
 from mozaik.experiments.optogenetic import *
 import mozaik
 
 test_dir = None
 PARAM_RNG = np.random.RandomState(1729)
+
+
+def test_signals_are_routed_per_sheet(monkeypatch):
+    """Verify each sheet receives its own distinct optogenetic input signal."""
+    sheets = {}
+    for name, value in [("exc", 1), ("inh", 2)]:
+        stimulator = SimpleNamespace(
+            stimulator_coords_x=np.full((1, 1), value),
+            stimulator_coords_y=np.zeros((1, 1)),
+            parameters=ParameterSet({"update_interval": 1.0}),
+            set_input=Mock(),
+            prepare_stimulation=Mock(),
+        )
+        sheets[name] = SimpleNamespace(
+            name=name, artificial_stimulators={"array": stimulator}
+        )
+    monkeypatch.setattr(
+        "mozaik.experiments.optogenetic.load_component",
+        lambda _: lambda sheet, x, y, dt, p: x[:, :, None],
+    )
+    experiment = SingleOptogeneticArrayStimulus(
+        SimpleNamespace(sheets=sheets),
+        MozaikExtendedParameterSet(
+            {
+                "num_trials": 1,
+                "stimulator_array_list": [
+                    {"sheet": name, "name": "array", "intensity_scaler": 1.0}
+                    for name in sheets
+                ],
+                "stimulating_signal_function": "unused",
+                "stimulating_signal_function_parameters": {
+                    "duration": 1,
+                    "intensity": 1.0,
+                },
+            }
+        ),
+    )
+    stimulus = experiment.stimuli[0]
+    for name, value in [("exc", 1), ("inh", 2)]:
+        stimulator = sheets[name].artificial_stimulators["array"]
+        Sheet.prepare_artificial_stimulation(
+            sheets[name], stimulus, 1, 0, experiment.direct_stimulation[0][name]
+        )
+        stimulator.set_input.assert_called_once()
+        np.testing.assert_array_equal(
+            stimulator.set_input.call_args.args[0], [[[value]]]
+        )
+        stimulator.prepare_stimulation.assert_called_once_with(1, 0)
 
 
 @pytest.fixture(scope="class")

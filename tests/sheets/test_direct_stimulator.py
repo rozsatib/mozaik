@@ -146,7 +146,7 @@ class TestOpticalStimulatorArrayChR:
                 {"signal_function_parameters": p}
             ),
         )
-        stimulus.direct_stimulation_signals = [signal]
+        stimulus.direct_stimulation_signals = {sheet.name: [signal]}
         return stimulus
 
     @classmethod

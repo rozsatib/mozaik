@@ -89,7 +89,7 @@ class ClosedLoopOptogeneticStimulation(Experiment):
                 set(stimulator_array_keys) ^ set(stimulator_param.keys()),
             )
 
-        stimulators, signals = OrderedDict(), []
+        stimulators, signals = OrderedDict(), {}
         self.direct_stimulation = []
         for i in range(len(self.parameters.stimulator_array_list)):
             p = self.parameters.stimulator_array_list[i]
@@ -103,11 +103,11 @@ class ClosedLoopOptogeneticStimulation(Experiment):
                 stimulator.stimulator_coords_x,
                 stimulator.parameters.update_interval,
             )
-            signals.append(
+            signals[p["sheet"]] = [
                 np.ones(
                     (np.shape(x)[0], np.shape(x)[1], int(self.parameters.duration / dt))
                 )
-            )
+            ]
 
         for trial in range(self.parameters.num_trials):
             self.direct_stimulation.append(stimulators)

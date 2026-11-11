@@ -362,7 +362,9 @@ def test_closed_loop_matches_open_loop_and_spontaneous_activity(
             recording_variables, test_dir, closed_loop=False, integrated=integrated
         )
         open_loop_exp = _single_video_stimulation(open_loop_model, video_path, duration)
-        open_loop_signal = open_loop_exp.stimuli[0].direct_stimulation_signals[0]
+        open_loop_signal = open_loop_exp.stimuli[0].direct_stimulation_signals[
+            "exc_sheet"
+        ][0]
         open_loop_output = _recorded_output(
             _run_first_stimulus(open_loop_model, open_loop_exp)
         )

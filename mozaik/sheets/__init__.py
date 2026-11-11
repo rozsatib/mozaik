@@ -409,9 +409,12 @@ class Sheet(BaseComponent):
         assert len(integrated_stimulators) <= 1, "Only one integrated optical stimulator per sheet may be active!"
 
         if stimulus is not None and len(active_ds_with_input) > 0:
-            assert len(stimulus.direct_stimulation_signals) == len(active_ds_with_input), "The number of stimulators requiring input (%d) and the number of stimulator inputs stored in the stimulus (%d) needs to be equal!" % (len(active_ds_with_input),len(stimulus.direct_stimulation_signals))
+            signals = stimulus.direct_stimulation_signals
+            if isinstance(signals, dict):
+                signals = signals[self.name]
+            assert len(signals) == len(active_ds_with_input), "The number of stimulators requiring input (%d) and the number of stimulator inputs stored in the stimulus (%d) needs to be equal!" % (len(active_ds_with_input),len(signals))
             for i in range(len(active_ds_with_input)):
-                active_ds_with_input[i].set_input(stimulus.direct_stimulation_signals[i])
+                active_ds_with_input[i].set_input(signals[i])
 
         for ds in active_stimulators:
             ds.prepare_stimulation(duration,offset)

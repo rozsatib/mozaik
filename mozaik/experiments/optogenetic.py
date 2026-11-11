@@ -60,6 +60,8 @@ class CorticalStimulationWithOptogeneticArray(Experiment):
         signal_function(sheet, coor_x, coor_y, update_interval, parameters)
 
     which returns a 3D array of stimulation values over space and time.
+
+    Inputs stored on each stimulus are keyed by sheet name.
     """
 
     required_parameters = ParameterSet(
@@ -88,7 +90,7 @@ class CorticalStimulationWithOptogeneticArray(Experiment):
     def append_direct_stim(self, model, signal_function, signal_function_parameters):
         sfp = deepcopy(signal_function_parameters)
         signal_function = load_component(signal_function)
-        stimulators, signals = OrderedDict(), []
+        stimulators, signals = OrderedDict(), {}
         self.direct_stimulation = []
         for i in range(len(self.parameters.stimulator_array_list)):
             p = self.parameters.stimulator_array_list[i]
@@ -102,7 +104,9 @@ class CorticalStimulationWithOptogeneticArray(Experiment):
             stimulators[p["sheet"]] = [
                 stimulator
             ]  # In this experiment we only have a single stimulator per sheet
-            signals.append(signal_function(model.sheets[p["sheet"]], x, y, dt, sfp))
+            signals[p["sheet"]] = [
+                signal_function(model.sheets[p["sheet"]], x, y, dt, sfp)
+            ]
 
         for trial in range(self.parameters.num_trials):
             self.direct_stimulation.append(stimulators)
@@ -1015,7 +1019,7 @@ class OptogeneticArrayStimulusCircleWithFullfieldSquareGrating(VisualExperiment)
         signal_function = load_component(signal_function)
 
         stimulators = OrderedDict()
-        signals = []
+        signals = {}
 
         for p in self.parameters.stimulator_array_list:
             stimulator = model.sheets[p["sheet"]].artificial_stimulators[p["name"]]
@@ -1030,9 +1034,9 @@ class OptogeneticArrayStimulusCircleWithFullfieldSquareGrating(VisualExperiment)
             local_sfp["intensity"] *= p["intensity_scaler"]
 
             stimulators[p["sheet"]] = [stimulator]
-            signals.append(
+            signals[p["sheet"]] = [
                 signal_function(model.sheets[p["sheet"]], x, y, dt, local_sfp)
-            )
+            ]
 
         for trial in range(self.parameters.num_trials):
             self.direct_stimulation.append(stimulators)
