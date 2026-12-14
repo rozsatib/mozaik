@@ -818,6 +818,27 @@ class KernelResponseOperator:
             return numpy.dot(numpy.dot(spatial[0], image), spatial[1])
         return numpy.dot(spatial.reshape(-1), image.reshape(-1))
 
+    def contrast_x_factors(self):
+        """Return spatial and temporal factors for gratings varying along x."""
+        if self._spatial_factors is None:
+            kernel = self.kernel_contrast_component.reshape(
+                -1, *self.spatial_shape
+            ).sum(axis=1)
+            return kernel.T, numpy.eye(kernel.shape[0])
+
+        spatial = numpy.column_stack(
+            [
+                (
+                    component[0].sum() * component[1]
+                    if isinstance(component, tuple)
+                    else component.sum(axis=0)
+                )
+                for component in self._spatial_factors
+            ]
+        )
+        spatial -= self.spatial_shape[0] * self._spatial_means
+        return spatial, self._temporal_factors
+
     def __call__(self, image, background_luminance):
         """Response to a single rendered image patch."""
 
@@ -943,6 +964,7 @@ class CellWithReceptiveField(object):
         )
         self.original_2024_lgn_mode = original_2024_lgn_mode
         self.filter_state = None
+        self.population_contrast_gain = None
 
         self.background_luminance = visual_space.background_luminance
         # The kernel is separated into a luminance and contrast component,
@@ -1047,7 +1069,7 @@ class CellWithReceptiveField(object):
         assert rf.kernel_duration <= self.response_length
         self.i = 0
 
-    def view(self):
+    def view(self, frame_mean=None):
         r"""
         Look at the visual space and update t
         Where the kernel temporal resolution is the same as the frame duration
@@ -1063,10 +1085,17 @@ class CellWithReceptiveField(object):
         view_array = self.visual_space.view(
             self.visual_region, pixel_size=self.receptive_field.spatial_resolution
         )
-        linear_response = self.kernel_response_operator(
-            view_array, self.background_luminance
+        normalization = (
+            self.background_luminance
+            if frame_mean is None
+            else (frame_mean if frame_mean > 0 else 1.0)
         )
+        linear_response = self.kernel_response_operator(view_array, normalization)
         contrast_time_course = linear_response.contrast
+        if self.population_contrast_gain is not None:
+            contrast_time_course = self.population_contrast_gain.scale_impulse(
+                contrast_time_course, view_array, frame_mean
+            )
         luminance_time_course = linear_response.luminance
         self.va = view_array
 
@@ -1118,9 +1147,12 @@ class CellWithReceptiveField(object):
         # We scale the luminance and contrast components separately,
         # and then add them
         nlg = self.gain_control.non_linear_gain
-        contrast_response = self.gain_function(
-            kernel_response.contrast, nlg.contrast_gain, nlg.contrast_scaler
-        )
+        if self.population_contrast_gain is not None:
+            contrast_response = kernel_response.contrast
+        else:
+            contrast_response = self.gain_function(
+                kernel_response.contrast, nlg.contrast_gain, nlg.contrast_scaler
+            )
         luminance_response = self.gain_function(
             kernel_response.luminance, nlg.luminance_gain, nlg.luminance_scaler
         )
@@ -1513,14 +1545,22 @@ class SpatioTemporalFilterRetinaLGN(SensoryInputComponent):
         for rf_type in self.rf_types:
             assert isinstance(input_currents[rf_type], list)
             if self.integrated_cs:
+                population_contrast = (
+                    self.parameters.get("population_contrast") is not None
+                )
+                first = 0 if population_contrast else 1
                 for i, (lgn_cell, input_current) in enumerate(
                     zip(self.sheets[rf_type].pop, input_currents[rf_type])
                 ):
                     assert isinstance(input_current, dict)
                     t = input_current["times"] + offset
+                    if population_contrast and t.size:
+                        # The native cell requires changes strictly after the
+                        # current simulation time, including at a boundary.
+                        t[0] = offset + ts
                     a = self.parameters.linear_scaler * input_current["amplitudes"]
                     lgn_cell.set_parameters(
-                        amplitude_times=t[1:], amplitude_values=a[1:] * 1000
+                        amplitude_times=t[first:], amplitude_values=a[first:] * 1000
                     )
 
             else:
@@ -1753,25 +1793,38 @@ class SpatioTemporalFilterRetinaLGN(SensoryInputComponent):
             for cell in self.input_cells[rf_type]:
                 cell.initialize(duration)
 
+        population_contrast = self.parameters.get("population_contrast") is not None
+        initial_time = (
+            visual_space.frame_number * visual_space.update_interval
+            if population_contrast
+            else 0.0
+        )
         while t < duration:
-            t = visual_space.update()
-            for rf_type in self.rf_types:
-                for cell in self.input_cells[rf_type]:
-                    cell.view()
-
-            if self.model.parameters.store_stimuli == True:
-                visual_region = VisualRegion(
-                    location_x=0,
-                    location_y=0,
-                    size_x=self.model.visual_field.size_x,
-                    size_y=self.model.visual_field.size_y,
+            t = visual_space.update() - initial_time
+            if population_contrast:
+                frame = visual_space.view(
+                    self.model.visual_field, pixel_size=self.visual_space_resolution_deg
                 )
-                im = visual_space.view(
-                    visual_region, pixel_size=self.visual_space_resolution_deg
-                )
+                frame_mean = float(frame.mean())
+                for cells in self.input_cells.values():
+                    for cell in cells:
+                        cell.view(frame_mean)
             else:
-                im = None
-            retinal_input.append(im)
+                for cells in self.input_cells.values():
+                    for cell in cells:
+                        cell.view()
+                frame = None
+                if self.model.parameters.store_stimuli:
+                    visual_region = VisualRegion(
+                        location_x=0,
+                        location_y=0,
+                        size_x=self.model.visual_field.size_x,
+                        size_y=self.model.visual_field.size_y,
+                    )
+                    frame = visual_space.view(
+                        visual_region, pixel_size=self.visual_space_resolution_deg
+                    )
+            retinal_input.append(frame if self.model.parameters.store_stimuli else None)
 
         kernel_responses = OrderedDict()
         for rf_type in self.rf_types:
@@ -1877,6 +1930,8 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
                 }
             ),
             "original_2024_lgn_mode": bool,
+            # Select A or B to use the calibrated 50 ms spiking contrast model.
+            "population_contrast": (str, type(None)),
             "cell": ParameterSet(
                 {
                     "model": str,
@@ -1936,6 +1991,16 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
         parameters.setdefault("spatial_layout", None)
         parameters.setdefault("temporal_scale_mode", "lognormal")
         parameters.setdefault("temporal_scale", 1.0)
+        version = parameters.setdefault("population_contrast", None)
+        if version is not None:
+            if version not in ("A", "B"):
+                raise ValueError("LGN contrast population version must be A or B")
+            if parameters.get("temporal_compensation") is None:
+                from mozaik.models.vision.lgn_contrast import load_current_calibration
+
+                parameters["temporal_compensation"] = ParameterSet(
+                    load_current_calibration()["temporal_compensation"]
+                )
         # Command-line overrides can supply nested parameter sets as dictionaries.
         for name in (
             "receptive_field_parameterization",
@@ -2059,6 +2124,8 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
         self._initialize_noise_sources()
         self._initialize_receptive_fields()
         self._initialize_temporal_compensation()
+        if self.parameters.population_contrast is not None:
+            self._initialize_population_contrast()
 
     def _create_retinal_sheet(self, rf_type, positions=None):
         cell = copy.deepcopy(self.parameters.cell)
@@ -2262,7 +2329,8 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
                 raw_abs_sum += numpy.abs(plane).sum()
 
         volume_element = (
-            receptive_field.spatial_resolution**2 * receptive_field.temporal_resolution
+            receptive_field.spatial_resolution**2
+            * receptive_field.temporal_resolution
         )
         if not numpy.isfinite(raw_abs_sum) or raw_abs_sum <= 0.0:
             raise ValueError("historical Cai97 RF has a nonpositive absolute sum")
@@ -2984,9 +3052,12 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
             self.input_cells[rf_type] = []
             positions = self.sheets[rf_type].canonical_positions_deg
             for global_index in numpy.flatnonzero(self.sheets[rf_type].pop._mask_local):
-                per_cell_parameters, rf_width, rf_height, rf_duration = (
-                    self._resolve_cell_receptive_field(rf_type, global_index)
-                )
+                (
+                    per_cell_parameters,
+                    rf_width,
+                    rf_height,
+                    rf_duration,
+                ) = self._resolve_cell_receptive_field(rf_type, global_index)
                 receptive_field_for_cell = SpatioTemporalReceptiveField(
                     rf_function,
                     per_cell_parameters,
@@ -3044,25 +3115,148 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
                     )
                 )
 
+    def create_contrast_rate_model(
+        self, version="A", *, gain_before_temporal_filter=True, contrast_tau_ms=None
+    ):
+        """Create an independent, deterministic readout of this population's RFs.
+
+        Call ``calculate_rates(duration_ms)`` after adding stimuli to the input
+        space, or with an empty space for a blank. The duration must be a whole
+        number of visual frames. The readout owns its contrast and RF history.
+
+        By default, gain scales each input frame before its RF response
+        accumulates, with 25 ms contrast-energy smoothing. Setting
+        ``contrast_tau_ms=50`` selects the validated 50 ms population calibration. Use
+        ``gain_before_temporal_filter=False`` for output gain or
+        ``contrast_tau_ms=0`` for the current frame's contrast energy.
+        """
+        from mozaik.models.vision.lgn_contrast import PopulationContrastRate
+
+        return PopulationContrastRate(
+            self,
+            version,
+            gain_before_temporal_filter=gain_before_temporal_filter,
+            contrast_tau_ms=contrast_tau_ms,
+        )
+
+    def _initialize_population_contrast(self):
+        from mozaik.models.vision.lgn_contrast import (
+            CALIBRATED_TAU_MS,
+            PopulationContrastCurrentGain,
+            _population_tunings,
+            load_current_calibration,
+        )
+
+        calibration = load_current_calibration()
+        recorded = calibration["temporal_compensation"]["provenance"]
+        actual = self._temporal_compensation_provenance()
+        for key in (
+            "cell_model",
+            "cell_params",
+            "noise",
+            "time_step_ms",
+            "temporal_resolution_ms",
+        ):
+            if actual[key] != recorded[key]:
+                raise ValueError(
+                    f"The population contrast current lookup was measured for a different {key}"
+                )
+        for polarity in self.rf_types:
+            fitted = calibration["temporal_compensation"][polarity]
+            coefficients = self.parameters.temporal_compensation[polarity]
+            if coefficients.b != fitted["b"] or coefficients.a != fitted["a"]:
+                raise ValueError(
+                    "The population contrast current lookup requires its fitted temporal compensation"
+                )
+        scaler = self.parameters.linear_scaler
+        if not numpy.isfinite(scaler) or scaler <= 0.0:
+            raise ValueError(
+                "Population contrast requires a positive finite linear_scaler"
+            )
+
+        frame_ms = self.model.input_space.update_interval
+        self.population_contrast_tuning = _population_tunings(
+            self, self.parameters.population_contrast, frame_ms, CALIBRATED_TAU_MS
+        )
+        for polarity, cells in self.input_cells.items():
+            lookup = calibration["f1_to_current"][polarity]
+            for cell, tuning in zip(
+                cells, self.population_contrast_tuning[polarity], strict=True
+            ):
+                cell.population_contrast_gain = PopulationContrastCurrentGain(
+                    cell.receptive_field, tuning, lookup, frame_ms, scaler
+                )
+
+    def _reset_population_contrast(self, offset):
+        if offset == 0 and self.model.parameters.get("reset", False):
+            for cells in self.input_cells.values():
+                for cell in cells:
+                    cell.filter_state = None
+                    cell.population_contrast_gain.reset()
+            self._initialize_temporal_compensation()
+
+    def _validate_population_contrast_duration(self, duration):
+        frame_count = duration / self.model.input_space.update_interval
+        if (
+            not numpy.isfinite(frame_count)
+            or frame_count < 0
+            or not numpy.isclose(frame_count, round(frame_count), rtol=0.0, atol=1e-8)
+        ):
+            raise ValueError(
+                "Population contrast requires durations that are nonnegative multiples of the visual frame interval"
+            )
+
     def process_input(self, visual_space, stimulus, duration=None, offset=0):
+        if self.parameters.get("population_contrast") is not None:
+            if duration is None:
+                duration = visual_space.get_maximum_duration()
+            self._validate_population_contrast_duration(duration)
+            self._reset_population_contrast(offset)
+            visual_space.set_duration(duration)
+            self.input = visual_space
+            # RF tails and contrast energy depend on the preceding presentation.
+            responses, retinal_input = self.calculate_kernel_responses(
+                visual_space, duration
+            )
+            self.inject_currents(
+                self._calculate_input_currents(responses), duration, offset
+            )
+            return retinal_input
         return SpatioTemporalFilterRetinaLGN.process_input(
             self, visual_space, stimulus, duration, offset
         )
 
     def inject_currents(self, input_currents, duration=None, offset=0):
         # Stimulus and blank segments both arrive here once, in order.
+        if self.parameters.get("population_contrast") is not None and duration == 0:
+            return
         input_currents = self._apply_temporal_compensation(input_currents)
         return SpatioTemporalFilterRetinaLGN.inject_currents(
             self, input_currents, duration, offset
         )
 
     def calculate_null_input(self, duration=None):
-        return SpatioTemporalFilterRetinaLGN.calculate_null_input(self, duration)
+        population_contrast = self.parameters.get("population_contrast") is not None
+        if population_contrast:
+            self._validate_population_contrast_duration(duration)
+        currents = SpatioTemporalFilterRetinaLGN.calculate_null_input(self, duration)
+        if population_contrast:
+            for cells in self.input_cells.values():
+                for cell in cells:
+                    cell.population_contrast_gain.advance_blank(duration)
+        return currents
 
     def provide_null_input(self, visual_space, duration=None, offset=0):
+        if self.parameters.get("population_contrast") is not None:
+            self._validate_population_contrast_duration(duration)
+            self._reset_population_contrast(offset)
         self.inject_currents(self.calculate_null_input(duration), duration, offset)
 
     def calculate_kernel_responses(self, visual_space, duration):
+        if self.parameters.get("population_contrast") is not None:
+            if duration is None:
+                duration = visual_space.get_maximum_duration()
+            self._validate_population_contrast_duration(duration)
         return SpatioTemporalFilterRetinaLGN.calculate_kernel_responses(
             self, visual_space, duration
         )

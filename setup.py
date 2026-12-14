@@ -30,6 +30,10 @@ setup(
                 'mozaik.tools',
                 'mozaik.visualization'
                 ],
+    package_data={'mozaik.models.vision': [
+        'data/lgn_x_contrast_population_weights.csv',
+        'data/lgn_x_contrast_current_calibration.json',
+    ]},
     author = "The Mozaik team",
     author_email = "antolikjan@gmail.com",
     description = "Python package mozaik is an integrated workflow framework for large scale neural simulations.",
