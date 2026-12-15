@@ -2057,7 +2057,9 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
                 from mozaik.models.vision.lgn_contrast import load_current_calibration
 
                 parameters["temporal_compensation"] = ParameterSet(
-                    load_current_calibration()["temporal_compensation"]
+                    load_current_calibration(
+                        parameters.cell.model, parameters.cell.params.as_dict()
+                    )["temporal_compensation"]
                 )
         # Command-line overrides can supply nested parameter sets as dictionaries.
         for name in (
@@ -3206,9 +3208,11 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
             load_current_calibration,
         )
 
-        calibration = load_current_calibration()
-        recorded = calibration["temporal_compensation"]["provenance"]
         actual = self._temporal_compensation_provenance()
+        calibration = load_current_calibration(
+            actual["cell_model"], actual["cell_params"]
+        )
+        recorded = calibration["temporal_compensation"]["provenance"]
         for key in (
             "cell_model",
             "cell_params",

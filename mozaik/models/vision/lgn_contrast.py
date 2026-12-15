@@ -2,25 +2,27 @@
 
 Configuration
 -------------
-Set ``population_contrast`` to ``'A'`` or ``'B'`` on
-``EccentricityDependentSpatioTemporalFilterRetinaLGN`` to enable the 50 ms
-spiking pathway. When ``temporal_compensation`` is ``None``, the component
-loads the bundled filter. A supplied filter must match the one used in the
-current sweep. The component checks the sampled RF configuration, AdExp cell
-and Kara-noise operating point against the calibration. The default
-``population_contrast=None`` selects the existing contrast-current pathway.
+The scientific-full and temporal-spread production presets use the 50 ms
+Version A spiking pathway. Set ``population_contrast='B'`` for the
+sensitivity population, or ``None`` for the signed-saturation pathway.
+When ``temporal_compensation`` is ``None``, the component loads the filter
+bundled with the selected lookup. A supplied filter must match the one used
+in the current sweep. The component checks the sampled RF configuration,
+AdExp cell and Kara-noise operating point against the calibration.
 
 For deterministic rates use ``lgn.create_contrast_rate_model(version='A',
 contrast_tau_ms=50)``. Version B is the sensitivity population. The original
 rate configuration defaults to 25 ms. Presentations and blanks must span
 whole visual frames. A 140 ms blank spans 40 frames at 3.5 ms.
 
-The calibration uses the native ``aeif_cond_exp_sc_nc`` cell with a 0.1 ms
-integration step, Cai RFs sampled at 3.5 ms, and a 45 cd/m² photopic background.
-The internal Gaussian current noise has ON mean and standard deviation of
-0.35642 and 2.35447 nA, and OFF values of 0.45672 and 2.39388 nA. The packaged
+The production calibration uses the Lo-adaptation native
+``aeif_cond_exp_sc_nc`` cell, a 0.1 ms integration step, Cai RFs sampled at
+3.5 ms, and a 45 cd/m² photopic background. The packaged
 ``data/lgn_x_contrast_current_calibration.json`` contains the lookup knots,
-compensator coefficients and RF and cell provenance.
+compensator coefficients and operating-point provenance. Its 5.301339 Hz
+inverse passed the independent reference tests. At 2 Hz the high-drive ON
+F1 error reaches 15.4%. See ``doc/lgn_model_setup.md`` for the production
+measurements and the accepted limitation.
 
 From local contrast to current
 ------------------------------
@@ -49,6 +51,11 @@ Contrast energy, RF tails and compensation history carry through blanks and
 presentations. The first current in each segment is scheduled on the next
 simulator tick, the earliest NEST permits. A simulator reset restores the
 blank state.
+
+Historical calibration protocol and results
+-------------------------------------------
+The sections below describe the earlier calibration, archived in
+``data/lgn_x_contrast_current_calibration_historical.json``.
 
 Fitting the temporal compensator
 --------------------------------
@@ -306,13 +313,28 @@ def _population_tunings(lgn, version, frame_ms, tau_ms):
     return tunings
 
 
-def load_current_calibration():
-    """Read the packaged current lookup and its compensated operating point."""
-    resource = files(__package__).joinpath(
-        "data/lgn_x_contrast_current_calibration.json"
+def load_current_calibration(cell_model=None, cell_params=None):
+    """Read the production lookup, using the archived lookup for its native cell."""
+    data = files(__package__).joinpath("data")
+    calibration = json.loads(
+        data.joinpath("lgn_x_contrast_current_calibration.json").read_text(
+            encoding="utf8"
+        )
     )
-    with resource.open() as stream:
-        return json.load(stream)
+    active = calibration["temporal_compensation"]["provenance"]
+    if cell_params is None or (
+        cell_model == active["cell_model"] and cell_params == active["cell_params"]
+    ):
+        return calibration
+    historical = json.loads(
+        data.joinpath("lgn_x_contrast_current_calibration_historical.json").read_text(
+            encoding="utf8"
+        )
+    )
+    recorded = historical["temporal_compensation"]["provenance"]
+    if cell_model == recorded["cell_model"] and cell_params == recorded["cell_params"]:
+        return historical
+    return calibration
 
 
 class PopulationContrastCurrentGain:

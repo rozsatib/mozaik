@@ -33,6 +33,7 @@ setup(
     package_data={'mozaik.models.vision': [
         'data/lgn_x_contrast_population_weights.csv',
         'data/lgn_x_contrast_current_calibration.json',
+        'data/lgn_x_contrast_current_calibration_historical.json',
     ]},
     author = "The Mozaik team",
     author_email = "antolikjan@gmail.com",
