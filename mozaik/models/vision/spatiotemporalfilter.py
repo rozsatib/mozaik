@@ -720,7 +720,7 @@ class SpatioTemporalReceptiveField(object):
 @dataclass
 class KernelResponse:
     r"""
-    Unscaled receptive-field convolution output split into two components.
+    Receptive-field convolution output split into two components.
 
     Parameters
     ----------
@@ -731,12 +731,16 @@ class KernelResponse:
 
     luminance : ndarray
         Response of the spatially uniform component of the receptive-field
-        kernel. This component tracks absolute image luminance and is used to
-        model luminance-dependent gain separately from contrast-dependent gain.
+        kernel. It tracks either the mean patch luminance or the frame-wise
+        Naka–Rushton drive, depending on the configured luminance gain.
     """
 
     contrast: numpy.ndarray
     luminance: numpy.ndarray
+
+
+def _saturate_luminance(luminance, gain, half_saturation):
+    return gain * luminance / (luminance + half_saturation)
 
 
 class KernelResponseOperator:
@@ -839,7 +843,7 @@ class KernelResponseOperator:
         spatial -= self.spatial_shape[0] * self._spatial_means
         return spatial, self._temporal_factors
 
-    def __call__(self, image, background_luminance):
+    def __call__(self, image, background_luminance, *, luminance_gain=None):
         """Response to a single rendered image patch."""
 
         image = numpy.asarray(image)
@@ -869,8 +873,14 @@ class KernelResponseOperator:
         # summing is equivalent to scaling its 1-D course by the image mean.
         return KernelResponse(
             contrast=contrast / background_luminance,
-            luminance=self.kernel_luminance_component * (image_sum / image.size),
+            luminance=self.luminance_impulse(image_sum / image.size, luminance_gain),
         )
+
+    def luminance_impulse(self, luminance, gain=None):
+        """Return the signed kernel impulse for a frame's mean luminance."""
+        if gain is not None:
+            luminance = _saturate_luminance(luminance, *gain)
+        return self.kernel_luminance_component * luminance
 
 
 class CellWithReceptiveField(object):
@@ -930,6 +940,7 @@ class CellWithReceptiveField(object):
         visual_space,
         original_2024_lgn_mode=False,
         kernel_response_operator=None,
+        frame_luminance_gain=False,
     ):
         self.x = x  # position in space
         self.y = y  #
@@ -965,6 +976,13 @@ class CellWithReceptiveField(object):
         self.original_2024_lgn_mode = original_2024_lgn_mode
         self.filter_state = None
         self.population_contrast_gain = None
+        self.frame_luminance_gain = None
+        if frame_luminance_gain:
+            nonlinear = gain_control.non_linear_gain
+            self.frame_luminance_gain = (
+                nonlinear.luminance_gain,
+                nonlinear.luminance_scaler,
+            )
 
         self.background_luminance = visual_space.background_luminance
         # The kernel is separated into a luminance and contrast component,
@@ -982,27 +1000,34 @@ class CellWithReceptiveField(object):
         elif self.kernel_response_operator.receptive_field is not rf:
             raise ValueError("kernel response operator does not match receptive field")
         luminance_kernel = self.kernel_response_operator.kernel_luminance_component
+        self.starting_luminance = (
+            0 if self.original_2024_lgn_mode else self.background_luminance
+        )
+        background_drive = self.background_luminance
+        starting_drive = self.starting_luminance
+        if self.frame_luminance_gain is not None:
+            background_drive = _saturate_luminance(
+                background_drive, *self.frame_luminance_gain
+            )
+            starting_drive = _saturate_luminance(
+                starting_drive, *self.frame_luminance_gain
+            )
         self.null_response = KernelResponse(
             contrast=0,
-            luminance=luminance_kernel.sum() * self.background_luminance,
+            luminance=luminance_kernel.sum() * background_drive,
         )
 
         # Unscaled cumulative sum of the luminance kernel (length = kdur)
         kernel_cumsum = numpy.cumsum(luminance_kernel)
         # Padded, scaled version for background-luminance step response
         self.kernel_luminance_cumsum_padded = numpy.concatenate(
-            [[0], self.background_luminance * kernel_cumsum]
+            [[0], background_drive * kernel_cumsum]
         )
         self.luminance_step_response = self.kernel_luminance_cumsum_padded
         self.luminance_steady_state = self.luminance_step_response[-1]
 
-        # Set starting luminance (default = background luminance)
-        self.starting_luminance = (
-            0 if self.original_2024_lgn_mode else self.background_luminance
-        )
-
-        # Tail from infinite past of constant starting_luminance
-        self.starting_luminance_kernel_state = self.starting_luminance * (
+        # Tail from the infinitely long initial field.
+        self.starting_luminance_kernel_state = starting_drive * (
             kernel_cumsum[-1] - kernel_cumsum[:-1]
         )
 
@@ -1090,7 +1115,9 @@ class CellWithReceptiveField(object):
             if frame_mean is None
             else (frame_mean if frame_mean > 0 else 1.0)
         )
-        linear_response = self.kernel_response_operator(view_array, normalization)
+        linear_response = self.kernel_response_operator(
+            view_array, normalization, luminance_gain=self.frame_luminance_gain
+        )
         contrast_time_course = linear_response.contrast
         if self.population_contrast_gain is not None:
             contrast_time_course = self.population_contrast_gain.scale_impulse(
@@ -1123,11 +1150,19 @@ class CellWithReceptiveField(object):
         """
         return gain * response / (numpy.abs(response) + scaler)
 
+    def luminance_current(self, response):
+        """Convert the accumulated luminance response to current."""
+        if self.frame_luminance_gain is not None:
+            return response
+        nonlinear = self.gain_control.non_linear_gain
+        return self.gain_function(
+            response, nonlinear.luminance_gain, nonlinear.luminance_scaler
+        )
+
     def response_current(self, kernel_response):
         r"""
-        Multiply the response (units of luminance (cd/m²) if we assume the
-        kernel values are dimensionless) by the 'gain', to produce a current in
-        nA. Returns a dictionary containing 'times' and 'amplitudes'.
+        Sum the contrast and luminance currents after applying any remaining
+        gain. Returns a dictionary containing 'times' and 'amplitudes'.
 
         Parameters
         ----------
@@ -1153,9 +1188,7 @@ class CellWithReceptiveField(object):
             contrast_response = self.gain_function(
                 kernel_response.contrast, nlg.contrast_gain, nlg.contrast_scaler
             )
-        luminance_response = self.gain_function(
-            kernel_response.luminance, nlg.luminance_gain, nlg.luminance_scaler
-        )
+        luminance_response = self.luminance_current(kernel_response.luminance)
         response = contrast_response + luminance_response
 
         # Remove extra padding at the end
@@ -1185,6 +1218,7 @@ class EccentricityDependentCellWithReceptiveField(CellWithReceptiveField):
         original_2024_lgn_mode=False,
         kernel_response_operator=None,
         debug_legacy_luminance_normalization=False,
+        frame_luminance_gain=False,
     ):
         # TEMPORARY DEBUG COMPATIBILITY ONLY. This deliberately restores the
         # legacy bug that used the spatial mean after the RF had already been
@@ -1201,6 +1235,7 @@ class EccentricityDependentCellWithReceptiveField(CellWithReceptiveField):
             visual_space,
             original_2024_lgn_mode,
             kernel_response_operator,
+            frame_luminance_gain=frame_luminance_gain,
         )
 
     def _validate_receptive_field_shape(self, kernel_shape):
@@ -1932,6 +1967,9 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
             "original_2024_lgn_mode": bool,
             # Select A or B to use the calibrated 50 ms spiking contrast model.
             "population_contrast": (str, type(None)),
+            # Evaluate luminance gain on the rendered RF patch each frame.
+            # In this mode the luminance scalers are in stimulus luminance units.
+            "frame_luminance_gain": bool,
             "cell": ParameterSet(
                 {
                     "model": str,
@@ -1992,6 +2030,7 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
         parameters.setdefault("temporal_scale_mode", "lognormal")
         parameters.setdefault("temporal_scale", 1.0)
         version = parameters.setdefault("population_contrast", None)
+        parameters.setdefault("frame_luminance_gain", False)
         if version is not None:
             if version not in ("A", "B"):
                 raise ValueError("LGN contrast population version must be A or B")
@@ -2512,7 +2551,8 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
         for polarity in ("ON", "OFF"):
             del nonlinear[f"luminance_gain_{polarity}"]
             del nonlinear[f"luminance_scaler_{polarity}"]
-        if self.parameters.luminance_scaler_spatial_mean_units:
+        frame_gain = self.parameters.get("frame_luminance_gain", False)
+        if self.parameters.luminance_scaler_spatial_mean_units and not frame_gain:
             if spatial_shape is None:
                 raise ValueError("spatial_shape is required for mean-unit scalers")
             nonlinear.luminance_scaler *= int(spatial_shape[0]) * int(spatial_shape[1])
@@ -2522,7 +2562,8 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
                     "historical_response_scale is required for historical RF units"
                 )
             nonlinear.contrast_scaler *= historical_response_scale
-            nonlinear.luminance_scaler *= historical_response_scale
+            if not frame_gain:
+                nonlinear.luminance_scaler *= historical_response_scale
         return gain_control
 
     def _noise_parameters(self, rf_type):
@@ -2681,11 +2722,7 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
             b, a = self._temporal_compensation_coefficients(rf_type)
             background = numpy.array(
                 [
-                    cell.gain_function(
-                        cell.null_response.luminance,
-                        cell.gain_control.non_linear_gain.luminance_gain,
-                        cell.gain_control.non_linear_gain.luminance_scaler,
-                    )
+                    cell.luminance_current(cell.null_response.luminance)
                     for cell in self.input_cells[rf_type]
                 ],
                 dtype=float,
@@ -3111,6 +3148,9 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
                         False,
                         debug_legacy_luminance_normalization=(
                             self.parameters.debug_legacy_luminance_normalization
+                        ),
+                        frame_luminance_gain=self.parameters.get(
+                            "frame_luminance_gain", False
                         ),
                     )
                 )
