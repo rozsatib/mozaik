@@ -1524,6 +1524,16 @@ class SpatioTemporalFilterRetinaLGN(SensoryInputComponent):
         logger.debug("Presenting visual stimulus from visual space %s" % visual_space)
         visual_space.set_duration(duration)
         self.input = visual_space
+        population_contrast = self.parameters.get("population_contrast") is not None
+        if population_contrast or self.parameters.get("frame_luminance_gain", False):
+            # The RF tail can depend on the preceding presentation.
+            responses, retinal_input = self.calculate_kernel_responses(
+                visual_space, duration
+            )
+            self.inject_currents(
+                self._calculate_input_currents(responses), duration, offset
+            )
+            return retinal_input
         st = MozaikParametrized.idd(stimulus)
         st.trial = None  # to avoid recalculating RFs response to multiple trials of the same stimulus
 
@@ -1831,7 +1841,7 @@ class SpatioTemporalFilterRetinaLGN(SensoryInputComponent):
         population_contrast = self.parameters.get("population_contrast") is not None
         initial_time = (
             visual_space.frame_number * visual_space.update_interval
-            if population_contrast
+            if population_contrast or self.parameters.get("frame_luminance_gain", False)
             else 0.0
         )
         while t < duration:
@@ -3227,12 +3237,13 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
                     cell.receptive_field, tuning, lookup, frame_ms, scaler
                 )
 
-    def _reset_population_contrast(self, offset):
+    def _reset_rf_history(self, offset):
         if offset == 0 and self.model.parameters.get("reset", False):
             for cells in self.input_cells.values():
                 for cell in cells:
                     cell.filter_state = None
-                    cell.population_contrast_gain.reset()
+                    if cell.population_contrast_gain is not None:
+                        cell.population_contrast_gain.reset()
             self._initialize_temporal_compensation()
 
     def _validate_population_contrast_duration(self, duration):
@@ -3247,28 +3258,23 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
             )
 
     def process_input(self, visual_space, stimulus, duration=None, offset=0):
-        if self.parameters.get("population_contrast") is not None:
+        population_contrast = self.parameters.get("population_contrast") is not None
+        if population_contrast or self.parameters.get("frame_luminance_gain", False):
             if duration is None:
                 duration = visual_space.get_maximum_duration()
-            self._validate_population_contrast_duration(duration)
-            self._reset_population_contrast(offset)
-            visual_space.set_duration(duration)
-            self.input = visual_space
-            # RF tails and contrast energy depend on the preceding presentation.
-            responses, retinal_input = self.calculate_kernel_responses(
-                visual_space, duration
-            )
-            self.inject_currents(
-                self._calculate_input_currents(responses), duration, offset
-            )
-            return retinal_input
+            if population_contrast:
+                self._validate_population_contrast_duration(duration)
+            self._reset_rf_history(offset)
         return SpatioTemporalFilterRetinaLGN.process_input(
             self, visual_space, stimulus, duration, offset
         )
 
     def inject_currents(self, input_currents, duration=None, offset=0):
         # Stimulus and blank segments both arrive here once, in order.
-        if self.parameters.get("population_contrast") is not None and duration == 0:
+        if duration == 0 and (
+            self.parameters.get("population_contrast") is not None
+            or self.parameters.get("frame_luminance_gain", False)
+        ):
             return
         input_currents = self._apply_temporal_compensation(input_currents)
         return SpatioTemporalFilterRetinaLGN.inject_currents(
@@ -3287,9 +3293,11 @@ class EccentricityDependentSpatioTemporalFilterRetinaLGN(SensoryInputComponent):
         return currents
 
     def provide_null_input(self, visual_space, duration=None, offset=0):
-        if self.parameters.get("population_contrast") is not None:
+        population_contrast = self.parameters.get("population_contrast") is not None
+        if population_contrast:
             self._validate_population_contrast_duration(duration)
-            self._reset_population_contrast(offset)
+        if population_contrast or self.parameters.get("frame_luminance_gain", False):
+            self._reset_rf_history(offset)
         self.inject_currents(self.calculate_null_input(duration), duration, offset)
 
     def calculate_kernel_responses(self, visual_space, duration):

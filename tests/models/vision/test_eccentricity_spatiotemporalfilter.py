@@ -713,6 +713,7 @@ def _rf_only_component(
     pynn_seed=936395,
     visual_field_size_x=16.0,
     visual_field_size_y=20.0,
+    frame_luminance_gain=False,
 ):
     component = object.__new__(EccentricityDependentSpatioTemporalFilterRetinaLGN)
     parameters = eccentricity_parameters(
@@ -735,6 +736,7 @@ def _rf_only_component(
     parameters.receptive_field.temporal_resolution = temporal_resolution
     parameters.center_size_log10_residual_sd = center_size_log10_residual_sd
     parameters.center_size_truncation_sd = center_size_truncation_sd
+    parameters.frame_luminance_gain = frame_luminance_gain
     if receptive_field_function_parameters is not None:
         parameters.receptive_field.func_params = ParameterSet(
             receptive_field_function_parameters
@@ -1781,6 +1783,56 @@ def spatial_temporal_scale_grid():
 
 
 class TestEccentricityLuminanceCorrection:
+    def test_frame_luminance_gain_convolves_patch_means_across_a_blank(
+        self, monkeypatch
+    ):
+        positions = dict(X_ON=np.zeros((2, 1)), X_OFF=np.zeros((2, 1)))
+        component = _rf_only_component(
+            positions, temporal_resolution=3.5, frame_luminance_gain=True
+        )
+        component.model.parameters.store_stimuli = False
+        space = component.model.input_space
+        levels = (0.0, 0.3, 5.0, space.background_luminance, 0.1, 0.4)
+        shown_levels = levels[:3] + levels[4:]
+        frame_ms = space.update_interval
+        monkeypatch.setattr(
+            space, "get_maximum_duration", lambda: len(levels) * frame_ms
+        )
+        shape = component.input_cells["X_ON"][0].receptive_field.shape[:2]
+        monkeypatch.setattr(
+            space,
+            "view",
+            lambda region, pixel_size: np.full(
+                shape, shown_levels[space.frame_number - 1]
+            ),
+        )
+        segments = []
+        monkeypatch.setattr(
+            component,
+            "inject_currents",
+            lambda currents, duration, offset: segments.append(currents),
+        )
+        stimulus = object()
+        component.process_input(space, stimulus, 3 * frame_ms)
+        component.provide_null_input(space, frame_ms, 3 * frame_ms)
+        component.process_input(space, stimulus, 2 * frame_ms, 4 * frame_ms)
+
+        for rf_type in RF_TYPES:
+            cell = component.input_cells[rf_type][0]
+            kernel = cell.receptive_field.as_dense().sum(axis=(0, 1))
+            nonlinear = cell.gain_control.non_linear_gain
+            luminances = np.repeat(levels, cell.update_factor)
+            prehistory = np.full(kernel.size - 1, space.background_luminance)
+            stimulus_luminance = np.concatenate([prehistory, luminances])
+            drive = nonlinear.luminance_gain * stimulus_luminance / (
+                stimulus_luminance + nonlinear.luminance_scaler
+            )
+            expected = np.convolve(drive, kernel, mode="valid")
+            actual = np.concatenate(
+                [segment[rf_type][0]["amplitudes"] for segment in segments]
+            )
+            np.testing.assert_allclose(actual, expected, rtol=1e-8, atol=1e-12)
+
 
     def test_temporary_debug_flag_restores_only_legacy_luminance_mean(self):
         positions = {
