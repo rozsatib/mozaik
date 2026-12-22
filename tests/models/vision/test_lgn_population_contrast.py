@@ -1,3 +1,5 @@
+import json
+from importlib.resources import files
 from types import SimpleNamespace
 
 import numpy as np
@@ -211,23 +213,36 @@ def test_population_contrast_rate_matches_direct_convolution_and_rectification(
 
 @pytest.mark.parametrize(
     "version,original,calibrated",
-    [("A", 0.886, 0.8895136689859311), ("B", 1.345, 1.339562216852332)],
+    [
+        (
+            "A",
+            (0.886, 3.940, 0.341),
+            (0.8895136689859311, 3.8491919237533088, 0.37673265752730495),
+        ),
+        (
+            "B",
+            (1.345, 3.929, 0.349),
+            (1.339562216852332, 3.8389000472132935, 0.3839065222331176),
+        ),
+    ],
 )
 def test_50_ms_rate_model_uses_the_matching_population(version, original, calibrated):
     standard, _ = _rate_model(version)
     validated, _ = _rate_model(version, contrast_tau_ms=50)
     assert validated.energy_update == pytest.approx(-np.expm1(-_FRAME_MS / 50))
+    old_k, old_mu, old_sigma = original
+    new_k, new_mu, new_sigma = calibrated
     for polarity in _POLARITIES:
         before, after = standard.tuning[polarity][0], validated.tuning[polarity][0]
-        assert after.c50 == pytest.approx(before.c50 * calibrated / original)
-        assert (after.source_index, after.n, after.r_opt) == (
-            before.source_index,
-            before.n,
-            before.r_opt,
+        assert after.c50 == pytest.approx(before.c50 * new_k / old_k)
+        assert (after.source_index, after.n) == (before.source_index, before.n)
+        original_normal_draw = (np.log(before.r_opt) - old_mu) / old_sigma
+        assert after.r_opt == pytest.approx(
+            np.exp(new_mu + new_sigma * original_normal_draw)
         )
 
 
-def _spiking_component():
+def _spiking_component(calibration=None):
     component = _rf_only_component(
         {polarity: np.zeros((2, 1)) for polarity in _POLARITIES},
         temporal_resolution=_FRAME_MS,
@@ -237,7 +252,8 @@ def _spiking_component():
     component.model.sim = SimpleNamespace(get_time_step=lambda: 0.1)
     component.model.parameters["reset"] = False
     component.model.parameters["store_stimuli"] = True
-    calibration = load_current_calibration()["temporal_compensation"]
+    if calibration is None:
+        calibration = load_current_calibration()["temporal_compensation"]
     component.parameters.population_contrast = "A"
     component.parameters.cell.model = calibration["provenance"]["cell_model"]
     component.parameters.cell.params = ParameterSet(
@@ -252,6 +268,22 @@ def _spiking_component():
     component._initialize_temporal_compensation()
     component._initialize_population_contrast()
     return component
+
+
+def test_archived_current_lookup_retains_its_original_amplitude_calibration():
+    archived = files("mozaik.models.vision").joinpath(
+        "data/lgn_x_contrast_current_calibration_historical.json"
+    )
+    calibration = json.loads(archived.read_text(encoding="utf8"))
+    component = _spiking_component(calibration["temporal_compensation"])
+    legacy = component.create_contrast_rate_model()
+    calibrated = component.create_contrast_rate_model(contrast_tau_ms=50)
+    for polarity in _POLARITIES:
+        assert (
+            component.population_contrast_tuning[polarity]
+            == calibrated.tuning[polarity]
+        )
+        assert calibrated.tuning[polarity][0].r_opt == legacy.tuning[polarity][0].r_opt
 
 
 class _FlashSequence:

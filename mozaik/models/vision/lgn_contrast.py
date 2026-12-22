@@ -28,9 +28,12 @@ From local contrast to current
 ------------------------------
 Each cell draws its contrast exponent n and half-saturation contrast c50
 jointly from the bundled population table. The 50 ms configuration multiplies
-c50 by 0.88951367 in A and 1.33956222 in B. The preferred-grating modulation
-R_opt is an independent lognormal draw with log-space mean and standard
-deviation of (3.940, 0.341) in A and (3.929, 0.349) in B.
+c50 by 0.88951367 in A and 1.33956222 in B. In the canonical self-g calibration,
+the 4 Hz attenuation is measured from the sampled contrast RFs of the
+scientific-full population. The resulting preferred-grating modulation R_opt
+is an independent lognormal draw with log-space mean and standard deviation
+of (3.849192, 0.376733) in A and (3.838900, 0.383907) in B. The archived
+current lookup retains its original 50 ms amplitude calibration.
 
 On each frame the stimulus contrast is computed relative to the visual-field
 mean. Twice the local contrast mean square, averaged in a Gaussian window
@@ -169,6 +172,10 @@ from scipy.special import expit
 
 _POPULATION = {"A": (0.886, 3.940, 0.341), "B": (1.345, 3.929, 0.349)}
 _POPULATION_50_MS = {
+    "A": (0.8895136689859311, 3.8491919237533088, 0.37673265752730495),
+    "B": (1.339562216852332, 3.8389000472132935, 0.3839065222331176),
+}
+_HISTORICAL_POPULATION_50_MS = {
     "A": (0.8895136689859311, 3.940, 0.341),
     "B": (1.339562216852332, 3.929, 0.349),
 }
@@ -284,6 +291,13 @@ def _population_tunings(lgn, version, frame_ms, tau_ms):
     if version not in _POPULATION:
         raise ValueError("LGN contrast population version must be A or B")
     population = _POPULATION_50_MS if tau_ms == CALIBRATED_TAU_MS else _POPULATION
+    native_cell = lgn.parameters.get("cell")
+    if tau_ms == CALIBRATED_TAU_MS and native_cell is not None:
+        _, historical = _select_current_calibration(
+            native_cell.model, native_cell.params.as_dict()
+        )
+        if historical:
+            population = _HISTORICAL_POPULATION_50_MS
     k, mu, sigma = population[version]
     resource = files(__package__).joinpath("data/lgn_x_contrast_population_weights.csv")
     with resource.open() as stream:
@@ -315,6 +329,10 @@ def _population_tunings(lgn, version, frame_ms, tau_ms):
 
 def load_current_calibration(cell_model=None, cell_params=None):
     """Read the production lookup, using the archived lookup for its native cell."""
+    return _select_current_calibration(cell_model, cell_params)[0]
+
+
+def _select_current_calibration(cell_model, cell_params):
     data = files(__package__).joinpath("data")
     calibration = json.loads(
         data.joinpath("lgn_x_contrast_current_calibration.json").read_text(
@@ -325,7 +343,7 @@ def load_current_calibration(cell_model=None, cell_params=None):
     if cell_params is None or (
         cell_model == active["cell_model"] and cell_params == active["cell_params"]
     ):
-        return calibration
+        return calibration, False
     historical = json.loads(
         data.joinpath("lgn_x_contrast_current_calibration_historical.json").read_text(
             encoding="utf8"
@@ -333,8 +351,8 @@ def load_current_calibration(cell_model=None, cell_params=None):
     )
     recorded = historical["temporal_compensation"]["provenance"]
     if cell_model == recorded["cell_model"] and cell_params == recorded["cell_params"]:
-        return historical
-    return calibration
+        return historical, True
+    return calibration, False
 
 
 class PopulationContrastCurrentGain:
